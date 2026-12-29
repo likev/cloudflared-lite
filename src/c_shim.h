@@ -137,6 +137,17 @@ int cf_h2_want_write(cf_h2 *h);
 int cf_h2_consume(cf_h2 *h, int32_t stream_id, size_t size);
 int cf_h2_submit_goaway(cf_h2 *h);
 
+/* ===== Platform DNS SRV helper ===== */
+
+typedef struct cf_srv_record {
+    uint16_t priority;
+    uint16_t weight;
+    uint16_t port;
+    char target[256];
+} cf_srv_record;
+
+int cf_win_query_srv(const char *qname, cf_srv_record *out, size_t max_out);
+
 #ifdef __cplusplus
 }
 #endif

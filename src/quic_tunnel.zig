@@ -773,7 +773,7 @@ pub fn runOnce(params: *const TunnelParams) RunResult {
                 a.free(b);
             }
             st.unreg_sent = true;
-            const deadline_s: u64 = if (params.stop_flag != null) 2 else 5;
+            const deadline_s: u64 = if (params.stop_flag != null) 3 else 5;
             st.unreg_deadline_ns = now + deadline_s * std.time.ns_per_s;
         }
         if (st.unreg_sent and (st.unreg_done or now >= st.unreg_deadline_ns)) {

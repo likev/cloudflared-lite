@@ -6,6 +6,7 @@
 #ifdef _WIN32
 #  include <winsock2.h>
 #  include <ws2tcpip.h>
+#  include <windns.h>
 #else
 #  include <sys/socket.h>
 #  include <netinet/in.h>
@@ -751,4 +752,37 @@ int cf_h2_submit_goaway(cf_h2 *h) {
     return nghttp2_submit_goaway(h->session, NGHTTP2_FLAG_NONE,
                                  nghttp2_session_get_last_proc_stream_id(h->session),
                                  NGHTTP2_NO_ERROR, NULL, 0);
+}
+
+/* ===== Platform DNS SRV helper ===== */
+
+int cf_win_query_srv(const char *qname, cf_srv_record *out, size_t max_out) {
+#ifdef _WIN32
+    if (!qname || !out || max_out == 0) return -1;
+    PDNS_RECORDA recs = NULL;
+    DNS_STATUS st = DnsQuery_A(qname, DNS_TYPE_SRV, DNS_QUERY_STANDARD, NULL, &recs, NULL);
+    if (st != ERROR_SUCCESS || !recs) return -1;
+    int count = 0;
+    for (PDNS_RECORDA r = recs; r != NULL && (size_t)count < max_out; r = r->pNext) {
+        if (r->wType != DNS_TYPE_SRV || !r->Data.SRV.pNameTarget) continue;
+        const char *tgt = r->Data.SRV.pNameTarget;
+        size_t len = strlen(tgt);
+        while (len > 0 && tgt[len - 1] == '.') len--;
+        if (len == 0) continue;
+        if (len >= sizeof(out[count].target)) len = sizeof(out[count].target) - 1;
+        out[count].priority = r->Data.SRV.wPriority;
+        out[count].weight = r->Data.SRV.wWeight;
+        out[count].port = r->Data.SRV.wPort;
+        memcpy(out[count].target, tgt, len);
+        out[count].target[len] = '\0';
+        count++;
+    }
+    DnsRecordListFree(recs, DnsFreeRecordList);
+    return count;
+#else
+    (void)qname;
+    (void)out;
+    (void)max_out;
+    return -1;
+#endif
 }

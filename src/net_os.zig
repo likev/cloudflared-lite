@@ -13,7 +13,7 @@ pub const PollFd = if (is_windows) extern struct {
     revents: i16,
 } else std.posix.pollfd;
 
-pub const POLLIN: i16 = if (is_windows) 0x0300 else std.posix.POLL.IN;
+pub const POLLIN: i16 = if (is_windows) 0x0100 else std.posix.POLL.IN;
 pub const POLLOUT: i16 = if (is_windows) 0x0010 else std.posix.POLL.OUT;
 pub const POLLERR: i16 = if (is_windows) 0x0001 else std.posix.POLL.ERR;
 pub const POLLHUP: i16 = if (is_windows) 0x0002 else std.posix.POLL.HUP;

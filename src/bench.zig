@@ -650,30 +650,34 @@ fn resolveBenchTarget(
     host: []const u8,
     is_quick: bool,
     override: ?std.net.Address,
-) ?std.net.Address {
-    if (override) |ov| return ov;
+) ?[]std.net.Address {
+    if (override) |ov| {
+        const one = allocator.alloc(std.net.Address, 1) catch return null;
+        one[0] = ov;
+        return one;
+    }
     if (is_quick) {
         const deadline = net_os.nowNs() + 8 * std.time.ns_per_s;
         while (net_os.nowNs() < deadline and !net_os.shutdown_requested.load(.acquire)) {
             if (dns.resolveAWithDoT(allocator, client_tls_ctx, host, 443)) |addrs| {
-                defer allocator.free(addrs);
-                if (addrs.len > 0) return addrs[0];
+                if (addrs.len > 0) return addrs;
+                allocator.free(addrs);
             } else |_| {}
             std.Thread.sleep(500 * std.time.ns_per_ms);
         }
         if (dns.resolveHost(allocator, host, 443)) |addrs| {
-            defer allocator.free(addrs);
-            if (addrs.len > 0) return addrs[0];
+            if (addrs.len > 0) return addrs;
+            allocator.free(addrs);
         } else |_| {}
         return null;
     }
     if (dns.resolveHost(allocator, host, 443)) |addrs| {
-        defer allocator.free(addrs);
-        if (addrs.len > 0) return addrs[0];
+        if (addrs.len > 0) return addrs;
+        allocator.free(addrs);
     } else |_| {}
     if (dns.resolveAWithDoT(allocator, client_tls_ctx, host, 443)) |addrs| {
-        defer allocator.free(addrs);
-        if (addrs.len > 0) return addrs[0];
+        if (addrs.len > 0) return addrs;
+        allocator.free(addrs);
     } else |_| {}
     return null;
 }
@@ -683,6 +687,19 @@ const RealPathMeasure = struct {
     mbps: f64 = 0,
     rtt_ms: f64 = 0,
     blocked: bool = false,
+    err_buf: [160]u8 = undefined,
+    err_len: usize = 0,
+
+    fn setErr(self: *RealPathMeasure, msg: []const u8) void {
+        const n = @min(msg.len, self.err_buf.len);
+        if (n > 0) @memcpy(self.err_buf[0..n], msg[0..n]);
+        self.err_len = n;
+    }
+
+    fn errSlice(self: *const RealPathMeasure) []const u8 {
+        if (self.err_len == 0) return "no response";
+        return self.err_buf[0..self.err_len];
+    }
 };
 
 const SingleGetOutcome = enum { ok, retryable, blocked };
@@ -691,7 +708,21 @@ const SingleGetResult = struct {
     outcome: SingleGetOutcome,
     body_bytes: u64 = 0,
     ttfb_ms: f64 = 0,
+    err_buf: [160]u8 = undefined,
+    err_len: usize = 0,
+
+    fn errSlice(self: *const SingleGetResult) []const u8 {
+        if (self.err_len == 0) return "";
+        return self.err_buf[0..self.err_len];
+    }
 };
+
+fn makeGetErr(outcome: SingleGetOutcome, ttfb_ms: f64, comptime fmt: []const u8, args: anytype) SingleGetResult {
+    var r = SingleGetResult{ .outcome = outcome, .ttfb_ms = ttfb_ms };
+    const s = std.fmt.bufPrint(&r.err_buf, fmt, args) catch "";
+    r.err_len = s.len;
+    return r;
+}
 
 fn headerEqualsValue(head: []const u8, header_name: []const u8, expected: []const u8) bool {
     var it = std.mem.splitSequence(u8, head, "\r\n");
@@ -763,13 +794,16 @@ fn doVerifiedBenchGet(
     deadline_ns: u64,
 ) SingleGetResult {
     const t0 = net_os.nowNs();
-    const sni_z = allocator.dupeZ(u8, host) catch return .{ .outcome = .retryable };
+    const sni_z = allocator.dupeZ(u8, host) catch return makeGetErr(.retryable, 0, "OOM", .{});
     defer allocator.free(sni_z);
 
-    const fd = net_os.connectWithTimeout(addr, 3000) catch return .{ .outcome = .retryable };
+    const fd = net_os.connectWithTimeout(addr, 3000) catch |err| {
+        return makeGetErr(.retryable, 0, "TCP connect failed: {any}", .{err});
+    };
     defer net_os.closeSocket(fd);
 
-    const tls = c.cf_tls_new(tls_ctx, net_os.fdToCInt(fd), sni_z.ptr) orelse return .{ .outcome = .retryable };
+    const tls = c.cf_tls_new(tls_ctx, net_os.fdToCInt(fd), sni_z.ptr) orelse
+        return makeGetErr(.retryable, 0, "TLS init failed", .{});
     defer c.cf_tls_free(tls);
     defer c.cf_tls_shutdown(tls);
 
@@ -781,22 +815,26 @@ fn doVerifiedBenchGet(
             hs_ok = true;
             break;
         }
-        if (rc < 0) return .{ .outcome = .retryable };
+        if (rc < 0) {
+            var ebuf: [128]u8 = undefined;
+            c.cf_tls_error_string(c.cf_tls_last_error(tls), &ebuf, ebuf.len);
+            return makeGetErr(.retryable, 0, "TLS handshake failed: {s}", .{std.mem.sliceTo(&ebuf, 0)});
+        }
         var pfd = [1]net_os.PollFd{.{
             .fd = fd,
             .events = if (want == 2) net_os.POLLOUT else net_os.POLLIN,
             .revents = 0,
         }};
-        _ = net_os.poll(&pfd, 30) catch return .{ .outcome = .retryable };
+        _ = net_os.poll(&pfd, 30) catch return makeGetErr(.retryable, 0, "TLS handshake poll failed", .{});
     }
-    if (!hs_ok) return .{ .outcome = .retryable };
+    if (!hs_ok) return makeGetErr(.retryable, 0, "TLS handshake timed out", .{});
 
     var req_buf: [512]u8 = undefined;
     const req = std.fmt.bufPrint(
         &req_buf,
         "GET {s}{s}?bytes={d} HTTP/1.1\r\nHost: {s}\r\nUser-Agent: cloudflared-zig-bench\r\nConnection: close\r\n\r\n",
         .{ bench_server.BENCH_PATH_PREFIX, nonce, req_bytes, host },
-    ) catch return .{ .outcome = .blocked };
+    ) catch return makeGetErr(.blocked, 0, "request buffer overflow", .{});
 
     var off: usize = 0;
     while (off < req.len and net_os.nowNs() < deadline_ns and !net_os.shutdown_requested.load(.acquire)) {
@@ -811,12 +849,12 @@ fn doVerifiedBenchGet(
                 .events = if (wn == -3) net_os.POLLOUT else net_os.POLLIN,
                 .revents = 0,
             }};
-            _ = net_os.poll(&pfd, 30) catch return .{ .outcome = .retryable };
+            _ = net_os.poll(&pfd, 30) catch return makeGetErr(.retryable, 0, "TLS write failed", .{});
             continue;
         }
-        return .{ .outcome = .retryable };
+        return makeGetErr(.retryable, 0, "TLS write failed", .{});
     }
-    if (off < req.len) return .{ .outcome = .retryable };
+    if (off < req.len) return makeGetErr(.retryable, 0, "TLS write failed", .{});
 
     var head_buf = std.ArrayList(u8).init(allocator);
     defer head_buf.deinit();
@@ -828,7 +866,8 @@ fn doVerifiedBenchGet(
         const rn = tlsReadWithDeadline(tls, fd, rtmp[0..4096], deadline_ns);
         if (rn > 0) {
             if (first_byte_ns == 0) first_byte_ns = net_os.nowNs();
-            head_buf.appendSlice(rtmp[0..@intCast(rn)]) catch return .{ .outcome = .retryable };
+            head_buf.appendSlice(rtmp[0..@intCast(rn)]) catch
+                return makeGetErr(.retryable, 0, "response header read failed/timed out", .{});
             if (std.mem.indexOf(u8, head_buf.items, "\r\n\r\n")) |p| {
                 sep_opt = p;
                 break;
@@ -836,28 +875,30 @@ fn doVerifiedBenchGet(
             continue;
         }
         if (rn == -1 and head_buf.items.len > 0) break;
-        return .{ .outcome = .retryable };
+        return makeGetErr(.retryable, 0, "response header read failed/timed out", .{});
     }
-    const sep = sep_opt orelse return .{ .outcome = .retryable };
+    const sep = sep_opt orelse return makeGetErr(.retryable, 0, "response header read failed/timed out", .{});
     const head = head_buf.items[0..sep];
     const leftover = head_buf.items[sep + 4 ..];
     const ttfb_ms = @as(f64, @floatFromInt(if (first_byte_ns > t0) first_byte_ns - t0 else 0)) / 1_000_000.0;
 
     const sline_end = std.mem.indexOf(u8, head, "\r\n") orelse head.len;
     const sline = head[0..sline_end];
-    const sp1 = std.mem.indexOfScalar(u8, sline, ' ') orelse return .{ .outcome = .blocked };
+    const sp1 = std.mem.indexOfScalar(u8, sline, ' ') orelse
+        return makeGetErr(.blocked, ttfb_ms, "malformed HTTP status line", .{});
     const after_sp = std.mem.trimLeft(u8, sline[sp1 + 1 ..], " ");
     const sp2 = std.mem.indexOfScalar(u8, after_sp, ' ') orelse after_sp.len;
-    const status = std.fmt.parseInt(u16, after_sp[0..sp2], 10) catch return .{ .outcome = .blocked };
+    const status = std.fmt.parseInt(u16, after_sp[0..sp2], 10) catch
+        return makeGetErr(.blocked, ttfb_ms, "invalid HTTP status code", .{});
 
     if (status == 502 or status == 503 or status == 521 or status == 522 or status == 530) {
-        return .{ .outcome = .retryable, .ttfb_ms = ttfb_ms };
+        return makeGetErr(.retryable, ttfb_ms, "HTTP {d}", .{status});
     }
     if (status != 200) {
-        return .{ .outcome = .blocked, .ttfb_ms = ttfb_ms };
+        return makeGetErr(.blocked, ttfb_ms, "HTTP {d}", .{status});
     }
     if (!headerEqualsValue(head, "x-cfzig-bench", nonce)) {
-        return .{ .outcome = .blocked, .ttfb_ms = ttfb_ms };
+        return makeGetErr(.blocked, ttfb_ms, "HTTP 200 missing matching X-Cfzig-Bench header", .{});
     }
 
     const is_chunked = headerContains(head, "transfer-encoding", "chunked");
@@ -933,31 +974,38 @@ fn doVerifiedBenchGet(
 fn measureRealPathHttps(
     allocator: std.mem.Allocator,
     client_tls_ctx: *c.cf_tls_ctx,
-    addr: std.net.Address,
+    addrs: []const std.net.Address,
     host: []const u8,
     nonce: []const u8,
-    is_quick: bool,
     active_s: u32,
 ) RealPathMeasure {
     var out = RealPathMeasure{};
-    const warmup_s: u64 = if (is_quick) 10 else 4;
+    const warmup_s: u64 = 10;
     const warmup_deadline = net_os.nowNs() + warmup_s * std.time.ns_per_s;
 
     // Warm-up + verification request (confirms route points to our built-in server via X-Cfzig-Bench).
     var verified = false;
+    var attempt: usize = 0;
     while (net_os.nowNs() < warmup_deadline and !net_os.shutdown_requested.load(.acquire)) {
+        const addr = addrs[attempt % addrs.len];
+        attempt += 1;
         const wres = doVerifiedBenchGet(allocator, client_tls_ctx, addr, host, nonce, 65536, warmup_deadline);
         switch (wres.outcome) {
             .ok => {
                 verified = true;
                 out.rtt_ms = wres.ttfb_ms;
+                out.err_len = 0;
                 break;
             },
             .blocked => {
                 out.blocked = true;
+                out.setErr(wres.errSlice());
                 return out;
             },
-            .retryable => std.Thread.sleep(300 * std.time.ns_per_ms),
+            .retryable => {
+                out.setErr(wres.errSlice());
+                std.Thread.sleep(300 * std.time.ns_per_ms);
+            },
         }
     }
     if (!verified) return out;
@@ -965,13 +1013,17 @@ fn measureRealPathHttps(
     const start_ns = net_os.nowNs();
     const deadline_ns = start_ns + @as(u64, active_s) * std.time.ns_per_s;
     while (net_os.nowNs() < deadline_ns and !net_os.shutdown_requested.load(.acquire)) {
+        const addr = addrs[attempt % addrs.len];
+        attempt += 1;
         const r = doVerifiedBenchGet(allocator, client_tls_ctx, addr, host, nonce, bench_server.DEFAULT_BENCH_BYTES, deadline_ns);
         if (r.outcome == .ok) {
             out.bytes += r.body_bytes;
         } else if (r.outcome == .blocked) {
             out.blocked = true;
+            out.setErr(r.errSlice());
             break;
         } else {
+            if (out.bytes == 0) out.setErr(r.errSlice());
             std.Thread.sleep(100 * std.time.ns_per_ms);
         }
     }
@@ -1011,7 +1063,8 @@ pub fn runRealPathBenchmark(cfg: RealPathBenchConfig) BenchResult {
     var res = BenchResult{ .chosen = .http2 };
     var host_owned: ?[]u8 = if (cfg.public_host_hint) |h| (a.dupe(u8, h) catch null) else null;
     defer if (host_owned) |h| a.free(h);
-    var target_addr_opt: ?std.net.Address = null;
+    var target_addrs_opt: ?[]std.net.Address = null;
+    defer if (target_addrs_opt) |s| a.free(s);
     var real_path_blocked = false;
 
     // Phase 1: QUIC real-path tunnel benchmark
@@ -1057,13 +1110,18 @@ pub fn runRealPathBenchmark(cfg: RealPathBenchConfig) BenchResult {
                     }
                 }
                 if (host_owned) |host| {
-                    target_addr_opt = resolveBenchTarget(a, cfg.client_tls_ctx, host, cfg.is_quick_tunnel, cfg.client_connect_override);
-                    if (target_addr_opt) |taddr| {
-                        const qm = measureRealPathHttps(a, cfg.client_tls_ctx, taddr, host, q_nonce, cfg.is_quick_tunnel, half_s);
+                    target_addrs_opt = resolveBenchTarget(a, cfg.client_tls_ctx, host, cfg.is_quick_tunnel, cfg.client_connect_override);
+                    if (target_addrs_opt) |taddrs| {
+                        const qm = measureRealPathHttps(a, cfg.client_tls_ctx, taddrs, host, q_nonce, half_s);
                         res.quic_bytes = qm.bytes;
                         res.quic_mbps = qm.mbps;
                         res.quic_rtt_ms = qm.rtt_ms;
                         real_path_blocked = qm.blocked;
+                        if (qm.bytes == 0) {
+                            std.log.warn("Real-path QUIC probe got 0 bytes on https://{s} ({s})", .{ host, qm.errSlice() });
+                        }
+                    } else {
+                        std.log.warn("Real-path benchmark could not resolve target hostname https://{s}", .{host});
                     }
                 }
             }
@@ -1128,14 +1186,19 @@ pub fn runRealPathBenchmark(cfg: RealPathBenchConfig) BenchResult {
                     }
                 }
                 if (host_owned) |host| {
-                    if (target_addr_opt == null) {
-                        target_addr_opt = resolveBenchTarget(a, cfg.client_tls_ctx, host, cfg.is_quick_tunnel, cfg.client_connect_override);
+                    if (target_addrs_opt == null) {
+                        target_addrs_opt = resolveBenchTarget(a, cfg.client_tls_ctx, host, cfg.is_quick_tunnel, cfg.client_connect_override);
                     }
-                    if (target_addr_opt) |taddr| {
-                        const hm = measureRealPathHttps(a, cfg.client_tls_ctx, taddr, host, h_nonce, cfg.is_quick_tunnel, half_s);
+                    if (target_addrs_opt) |taddrs| {
+                        const hm = measureRealPathHttps(a, cfg.client_tls_ctx, taddrs, host, h_nonce, half_s);
                         res.h2_bytes = hm.bytes;
                         res.h2_mbps = hm.mbps;
                         res.h2_rtt_ms = hm.rtt_ms;
+                        if (hm.bytes == 0) {
+                            std.log.warn("Real-path HTTP/2 probe got 0 bytes on https://{s} ({s})", .{ host, hm.errSlice() });
+                        }
+                    } else {
+                        std.log.warn("Real-path benchmark could not resolve target hostname https://{s}", .{host});
                     }
                 }
             }

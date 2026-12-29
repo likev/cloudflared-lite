@@ -222,6 +222,7 @@ pub fn build(b: *std.Build) void {
         exe.linkSystemLibrary("crypt32");
         exe.linkSystemLibrary("advapi32");
         exe.linkSystemLibrary("bcrypt");
+        exe.linkSystemLibrary("dnsapi");
     } else {
         exe.linkSystemLibrary("pthread");
     }
@@ -235,6 +236,39 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     test_step.dependOn(&b.addRunArtifact(capnp_tests).step);
+
+    const dns_tests = b.addTest(.{
+        .root_source_file = b.path("src/dns.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    dns_tests.addIncludePath(b.path("src"));
+    dns_tests.addIncludePath(b.path("deps/wolfssl"));
+    dns_tests.addIncludePath(b.path("deps/ngtcp2/lib/includes"));
+    dns_tests.addIncludePath(b.path("deps/ngtcp2/crypto/includes"));
+    dns_tests.addIncludePath(b.path("deps/nghttp2/lib/includes"));
+    dns_tests.addIncludePath(b.path("deps_config"));
+    dns_tests.root_module.addCMacro("WOLFSSL_USER_SETTINGS", "1");
+    dns_tests.root_module.addCMacro("NGTCP2_STATICLIB", "1");
+    dns_tests.root_module.addCMacro("NGHTTP2_STATICLIB", "1");
+    dns_tests.addCSourceFile(.{
+        .file = b.path("src/c_shim.c"),
+        .flags = common_cflags,
+    });
+    dns_tests.linkLibrary(ngtcp2);
+    dns_tests.linkLibrary(nghttp2);
+    dns_tests.linkLibrary(wolfssl);
+    if (is_windows) {
+        dns_tests.linkSystemLibrary("ws2_32");
+        dns_tests.linkSystemLibrary("crypt32");
+        dns_tests.linkSystemLibrary("advapi32");
+        dns_tests.linkSystemLibrary("bcrypt");
+        dns_tests.linkSystemLibrary("dnsapi");
+    } else {
+        dns_tests.linkSystemLibrary("pthread");
+    }
+    test_step.dependOn(&b.addRunArtifact(dns_tests).step);
 
     const config_tests = b.addTest(.{
         .root_source_file = b.path("src/config.zig"),
@@ -263,6 +297,7 @@ pub fn build(b: *std.Build) void {
         config_tests.linkSystemLibrary("crypt32");
         config_tests.linkSystemLibrary("advapi32");
         config_tests.linkSystemLibrary("bcrypt");
+        config_tests.linkSystemLibrary("dnsapi");
     } else {
         config_tests.linkSystemLibrary("pthread");
     }
@@ -295,6 +330,7 @@ pub fn build(b: *std.Build) void {
         h2_tests.linkSystemLibrary("crypt32");
         h2_tests.linkSystemLibrary("advapi32");
         h2_tests.linkSystemLibrary("bcrypt");
+        h2_tests.linkSystemLibrary("dnsapi");
     } else {
         h2_tests.linkSystemLibrary("pthread");
     }
@@ -340,6 +376,7 @@ pub fn build(b: *std.Build) void {
         bench_tests.linkSystemLibrary("crypt32");
         bench_tests.linkSystemLibrary("advapi32");
         bench_tests.linkSystemLibrary("bcrypt");
+        bench_tests.linkSystemLibrary("dnsapi");
     } else {
         bench_tests.linkSystemLibrary("pthread");
     }

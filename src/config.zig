@@ -931,7 +931,23 @@ pub fn provisionQuickTunnel(allocator: std.mem.Allocator, tls_ctx: *c.cf_tls_ctx
         const code = std.fmt.parseInt(u16, after[0..sp2], 10) catch 0;
         if (code < 200 or code >= 300) {
             const snippet = std.mem.trim(u8, body_owned[0..@min(body_owned.len, 200)], " \t\r\n");
-            std.log.err("Quick Tunnel API returned HTTP {d}: {s}", .{ code, snippet });
+            var retry_after: ?[]const u8 = null;
+            var hit = std.mem.splitSequence(u8, hdr, "\r\n");
+            _ = hit.next();
+            while (hit.next()) |line| {
+                const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+                const name = std.mem.trim(u8, line[0..colon], " \t");
+                if (std.ascii.eqlIgnoreCase(name, "retry-after")) {
+                    const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
+                    if (val.len > 0) retry_after = val;
+                    break;
+                }
+            }
+            if (retry_after) |ra| {
+                std.log.err("Quick Tunnel API returned HTTP {d} (retry-after: {s}s): {s}", .{ code, ra, snippet });
+            } else {
+                std.log.err("Quick Tunnel API returned HTTP {d}: {s}", .{ code, snippet });
+            }
             return error.QuickTunnelHttpError;
         }
     }

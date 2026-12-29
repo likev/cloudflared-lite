@@ -929,7 +929,7 @@ pub fn runOnce(params: *const TunnelParams) RunResult {
             } else |_| {}
             _ = c.cf_h2_resume_data(h2, st.ctrl_stream_id);
             st.unreg_sent = true;
-            const deadline_s: u64 = if (params.stop_flag != null) 2 else 5;
+            const deadline_s: u64 = if (params.stop_flag != null) 3 else 5;
             st.unreg_deadline_ns = now + deadline_s * std.time.ns_per_s;
         }
         if (st.unreg_sent and (st.unreg_done or now >= st.unreg_deadline_ns)) {
