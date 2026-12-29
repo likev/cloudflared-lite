@@ -1,0 +1,127 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Zig 0.14.1
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZIG_URL="https://ziglang.org/download/0.14.1/zig-x86_64-linux-0.14.1.tar.xz"
+          ZIG_SHA="24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c"
+          curl -fsSL "$ZIG_URL" -o /tmp/zig.tar.xz
+          echo "${ZIG_SHA}  /tmp/zig.tar.xz" | sha256sum -c -
+          mkdir -p /tmp/zig
+          tar -xJf /tmp/zig.tar.xz --strip-components=1 -C /tmp/zig
+          rm -f /tmp/zig.tar.xz
+          echo "/tmp/zig" >> "$GITHUB_PATH"
+          /tmp/zig/zig version
+
+      - name: Fetch pinned C dependencies
+        run: ./scripts/fetch-deps.sh
+
+      - name: Run unit tests
+        run: zig build test --summary all
+
+      - name: Build static Linux amd64 binary (musl)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          zig build -Dtarget=x86_64-linux-musl -Doptimize=ReleaseSmall
+          cp zig-out/bin/cloudflared-zig dist/cloudflared-zig-linux-amd64
+          file dist/cloudflared-zig-linux-amd64
+          ./dist/cloudflared-zig-linux-amd64 --version
+
+      - name: Build Windows amd64 binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          zig build -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSmall
+          cp zig-out/bin/cloudflared-zig.exe dist/cloudflared-zig-windows-amd64.exe
+          file dist/cloudflared-zig-windows-amd64.exe
+
+      - name: Generate checksums and release notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum cloudflared-zig-windows-amd64.exe cloudflared-zig-linux-amd64 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+          WIN_SIZE="$(stat -c '%s' cloudflared-zig-windows-amd64.exe)"
+          LIN_SIZE="$(stat -c '%s' cloudflared-zig-linux-amd64)"
+          WIN_SHA="$(awk '/cloudflared-zig-windows-amd64\.exe$/ {print $1}' SHA256SUMS.txt)"
+          LIN_SHA="$(awk '/cloudflared-zig-linux-amd64$/ {print $1}' SHA256SUMS.txt)"
+
+          cat <<'EOF' > RELEASE_NOTES.md
+          Ultra-light Cloudflare Tunnel client (`cloudflared-zig`) written in **Zig 0.14.1** with **ngtcp2 v1.27.1 + wolfSSL v5.9.6-stable + nghttp2 v1.72.0**.
+
+          ### Highlights
+          - **HTTP/1.1, HTTPS & WebSocket** local origin proxying (`--host-header`, `--no-tls-verify`)
+          - **QUIC & HTTP/2** edge transports over TLS 1.3 (`--protocol auto|quic|http2`)
+          - **Quick Tunnels & Named Tunnels** (`--token`, `--token-file`, `--credentials-file`, `--config`)
+          - **Startup real-path benchmark** (`--protocol auto`): exposes a built-in loopback HTTP server only on `/__cfzig_bench/<nonce>` (returning `503` for all other paths), verifies `X-Cfzig-Bench`, and selects the faster transport (falls back to `edge:7844` + `cdnjs.cloudflare.com` when no public hostname is available or for `--bench-only`).
+
+          ### Quick Start
+          ```bash
+          # Quick Tunnel
+          cloudflared-zig --url http://localhost:8080
+
+          # Named Tunnel
+          cloudflared-zig tunnel run --config ~/.cloudflared/config.yml
+          cloudflared-zig tunnel run --token "$TUNNEL_TOKEN" --bench-host app.example.com
+
+          # Standalone edge benchmark
+          cloudflared-zig --protocol auto --bench-seconds 6 --bench-only
+          ```
+
+          ### Assets & Checksums (SHA-256)
+          | File | Size | SHA-256 |
+          | --- | --- | --- |
+          EOF
+          printf '| `cloudflared-zig-windows-amd64.exe` | `%s` B | `%s` |\n' "$WIN_SIZE" "$WIN_SHA" >> RELEASE_NOTES.md
+          printf '| `cloudflared-zig-linux-amd64` | `%s` B | `%s` |\n' "$LIN_SIZE" "$LIN_SHA" >> RELEASE_NOTES.md
+          cat <<'EOF' >> RELEASE_NOTES.md
+
+          Verify downloads with `sha256sum -c SHA256SUMS.txt`.
+
+          ### Notes
+          - `cloudflared-zig-windows-amd64.exe` is **unsigned** (Windows SmartScreen may warn).
+          - `cloudflared-zig-linux-amd64` is statically linked against `musl` (no glibc version requirement).
+          - Repository source is **MIT** licensed; statically linked **wolfSSL** is **GPLv2+** (or commercial license); `ngtcp2` and `nghttp2` are **MIT** licensed.
+          EOF
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "$TAG" --notes-file dist/RELEASE_NOTES.md
+            gh release upload "$TAG" --clobber \
+              dist/cloudflared-zig-windows-amd64.exe \
+              dist/cloudflared-zig-linux-amd64 \
+              dist/SHA256SUMS.txt
+          else
+            gh release create "$TAG" \
+              --title "$TAG" \
+              --notes-file dist/RELEASE_NOTES.md \
+              dist/cloudflared-zig-windows-amd64.exe \
+              dist/cloudflared-zig-linux-amd64 \
+              dist/SHA256SUMS.txt
+          fi
